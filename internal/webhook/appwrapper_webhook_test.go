@@ -19,6 +19,7 @@ package webhook
 import (
 	"encoding/json"
 
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -254,6 +255,81 @@ var _ = Describe("AppWrapper Webhook Tests", func() {
 
 				Expect(k8sClient.Create(ctx, aw)).To(Succeed(), "PodSets should be inferred")
 				Expect(k8sClient.Delete(ctx, aw)).To(Succeed())
+			})
+		})
+
+		Context("Raw PodSpec paths (CRDs without PodTemplateSpec wrappers)", func() {
+			It("DeclaredPodSets with raw PodSpec paths are accepted", func() {
+				aw := toAppWrapper(customCRDWithSingleRawPodSpec(100))
+				Expect(k8sClient.Create(ctx, aw)).To(Succeed(), "Raw PodSpec paths should be accepted")
+				Expect(k8sClient.Delete(ctx, aw)).To(Succeed())
+			})
+
+			It("Multiple raw PodSpec paths in a single component are accepted", func() {
+				aw := toAppWrapper(customCRDWithRawPodSpec(2, 100))
+				Expect(k8sClient.Create(ctx, aw)).To(Succeed(), "Multiple raw PodSpec paths should be accepted")
+				Expect(k8sClient.Delete(ctx, aw)).To(Succeed())
+			})
+
+			It("Mixed raw PodSpec and PodTemplateSpec components are accepted", func() {
+				aw := toAppWrapper(customCRDWithSingleRawPodSpec(100), pod(100))
+				Expect(k8sClient.Create(ctx, aw)).To(Succeed(), "Mixed raw PodSpec and PodTemplateSpec should be accepted")
+				Expect(k8sClient.Delete(ctx, aw)).To(Succeed())
+			})
+		})
+
+		Context("CompletionPolicy validation", func() {
+			It("Valid CompletionPolicy triggerRef matching a component is accepted", func() {
+				jobComp := jobForInference(1, 1, 100)
+				aw := toAppWrapper(pod(100), jobComp)
+				// Extract the job name from the component template
+				jobName := extractName(jobComp)
+				aw.Spec.CompletionPolicy = &awv1beta2.CompletionPolicy{
+					TriggerRef: v1.TypedLocalObjectReference{
+						APIGroup: ptr.To("batch"),
+						Kind:     "Job",
+						Name:     jobName,
+					},
+				}
+				Expect(k8sClient.Create(ctx, aw)).To(Succeed(), "CompletionPolicy with valid triggerRef should be accepted")
+				Expect(k8sClient.Delete(ctx, aw)).To(Succeed())
+			})
+
+			It("CompletionPolicy triggerRef not matching any component is rejected", func() {
+				aw := toAppWrapper(pod(100))
+				aw.Spec.CompletionPolicy = &awv1beta2.CompletionPolicy{
+					TriggerRef: v1.TypedLocalObjectReference{
+						APIGroup: ptr.To("batch"),
+						Kind:     "Job",
+						Name:     "nonexistent-job",
+					},
+				}
+				Expect(k8sClient.Create(ctx, aw)).ShouldNot(Succeed(), "CompletionPolicy with non-matching triggerRef should be rejected")
+			})
+
+			It("CompletionPolicy is immutable on update", func() {
+				jobComp := jobForInference(1, 1, 100)
+				aw := toAppWrapper(pod(100), jobComp)
+				jobName := extractName(jobComp)
+				aw.Spec.CompletionPolicy = &awv1beta2.CompletionPolicy{
+					TriggerRef: v1.TypedLocalObjectReference{
+						APIGroup: ptr.To("batch"),
+						Kind:     "Job",
+						Name:     jobName,
+					},
+				}
+				awName := types.NamespacedName{Name: aw.Name, Namespace: aw.Namespace}
+				Expect(k8sClient.Create(ctx, aw)).To(Succeed())
+
+				aw = getAppWrapper(awName)
+				aw.Spec.CompletionPolicy.TriggerRef.Name = "different-name"
+				Expect(k8sClient.Update(ctx, aw)).ShouldNot(Succeed(), "CompletionPolicy should be immutable")
+
+				aw = getAppWrapper(awName)
+				aw.Spec.CompletionPolicy = nil
+				Expect(k8sClient.Update(ctx, aw)).ShouldNot(Succeed(), "Cannot remove CompletionPolicy")
+
+				Expect(k8sClient.Delete(ctx, getAppWrapper(awName))).To(Succeed())
 			})
 		})
 	})

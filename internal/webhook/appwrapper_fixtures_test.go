@@ -23,6 +23,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -588,4 +589,75 @@ func rayJobForInference(workerCount int, milliCPU int64) awv1beta2.AppWrapperCom
 	return awv1beta2.AppWrapperComponent{
 		Template: runtime.RawExtension{Raw: jsonBytes},
 	}
+}
+
+// customCRDWithRawPodSpec creates a component for a CRD that uses raw PodSpec fields
+// (like KServe LLMInferenceService) instead of PodTemplateSpec wrappers.
+const customCRDRawPodSpecYAML = `
+apiVersion: serving.example.io/v1alpha1
+kind: CustomInferenceService
+metadata:
+  name: %v
+spec:
+  model:
+    name: test-model
+  replicas: %v
+  template:
+    containers:
+    - name: model-server
+      image: quay.io/example/model-server:latest
+      resources:
+        requests:
+          cpu: %v
+          memory: 2Gi
+  worker:
+    containers:
+    - name: worker
+      image: quay.io/example/worker:latest
+      resources:
+        requests:
+          cpu: %v
+          memory: 4Gi`
+
+func customCRDWithRawPodSpec(replicas int, milliCPU int64) awv1beta2.AppWrapperComponent {
+	yamlString := fmt.Sprintf(customCRDRawPodSpecYAML,
+		randName("custom-crd"),
+		replicas,
+		resource.NewMilliQuantity(milliCPU, resource.DecimalSI),
+		resource.NewMilliQuantity(milliCPU*2, resource.DecimalSI),
+	)
+	jsonBytes, err := yaml.YAMLToJSON([]byte(yamlString))
+	Expect(err).NotTo(HaveOccurred())
+	return awv1beta2.AppWrapperComponent{
+		DeclaredPodSets: []awv1beta2.AppWrapperPodSet{
+			{Replicas: ptr.To(int32(replicas)), Path: "template.spec.template"},
+			{Replicas: ptr.To(int32(replicas)), Path: "template.spec.worker"},
+		},
+		Template: runtime.RawExtension{Raw: jsonBytes},
+	}
+}
+
+func customCRDWithSingleRawPodSpec(milliCPU int64) awv1beta2.AppWrapperComponent {
+	yamlString := fmt.Sprintf(customCRDRawPodSpecYAML,
+		randName("custom-crd"),
+		1,
+		resource.NewMilliQuantity(milliCPU, resource.DecimalSI),
+		resource.NewMilliQuantity(milliCPU*2, resource.DecimalSI),
+	)
+	jsonBytes, err := yaml.YAMLToJSON([]byte(yamlString))
+	Expect(err).NotTo(HaveOccurred())
+	return awv1beta2.AppWrapperComponent{
+		DeclaredPodSets: []awv1beta2.AppWrapperPodSet{
+			{Replicas: ptr.To(int32(1)), Path: "template.spec.template"},
+		},
+		Template: runtime.RawExtension{Raw: jsonBytes},
+	}
+}
+
+// extractName decodes a component template and returns metadata.name
+func extractName(comp awv1beta2.AppWrapperComponent) string {
+	obj := &unstructured.Unstructured{}
+	_, _, err := unstructured.UnstructuredJSONScheme.Decode(comp.Template.Raw, nil, obj)
+	Expect(err).NotTo(HaveOccurred())
+	return obj.GetName()
 }

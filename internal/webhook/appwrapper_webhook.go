@@ -197,7 +197,7 @@ func (w *appWrapperWebhook) validateAppWrapperCreate(ctx context.Context, aw *aw
 			}
 		}
 
-		// 4. Every DeclaredPodSet must specify a path within Template to a v1.PodSpecTemplate
+		// 4. Every DeclaredPodSet must specify a path within Template to a v1.PodTemplateSpec or v1.PodSpec
 		podSetsPath := compPath.Child("podSets")
 		for psIdx, ps := range component.DeclaredPodSets {
 			podSetPath := podSetsPath.Index(psIdx)
@@ -205,7 +205,7 @@ func (w *appWrapperWebhook) validateAppWrapperCreate(ctx context.Context, aw *aw
 				allErrors = append(allErrors, field.Required(podSetPath.Child("path"), "podspec must specify path"))
 			}
 			if _, err := utils.GetPodTemplateSpec(unstruct, ps.Path); err != nil {
-				allErrors = append(allErrors, field.Invalid(podSetPath.Child("path"), ps.Path, fmt.Sprintf("path does not refer to a v1.PodSpecTemplate: %v", err)))
+				allErrors = append(allErrors, field.Invalid(podSetPath.Child("path"), ps.Path, fmt.Sprintf("path does not refer to a PodTemplateSpec or PodSpec: %v", err)))
 			}
 		}
 
