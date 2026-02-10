@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"reflect"
 
 	authv1 "k8s.io/api/authorization/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -197,7 +198,7 @@ func (w *appWrapperWebhook) validateAppWrapperCreate(ctx context.Context, aw *aw
 			}
 		}
 
-		// 4. Every DeclaredPodSet must specify a path within Template to a v1.PodSpecTemplate
+		// 4. Every DeclaredPodSet must specify a path within Template to a v1.PodTemplateSpec or v1.PodSpec
 		podSetsPath := compPath.Child("podSets")
 		for psIdx, ps := range component.DeclaredPodSets {
 			podSetPath := podSetsPath.Index(psIdx)
@@ -205,7 +206,7 @@ func (w *appWrapperWebhook) validateAppWrapperCreate(ctx context.Context, aw *aw
 				allErrors = append(allErrors, field.Required(podSetPath.Child("path"), "podspec must specify path"))
 			}
 			if _, err := utils.GetPodTemplateSpec(unstruct, ps.Path); err != nil {
-				allErrors = append(allErrors, field.Invalid(podSetPath.Child("path"), ps.Path, fmt.Sprintf("path does not refer to a v1.PodSpecTemplate: %v", err)))
+				allErrors = append(allErrors, field.Invalid(podSetPath.Child("path"), ps.Path, fmt.Sprintf("path does not refer to a PodTemplateSpec or PodSpec: %v", err)))
 			}
 		}
 
@@ -230,6 +231,32 @@ func (w *appWrapperWebhook) validateAppWrapperCreate(ctx context.Context, aw *aw
 	}
 	if podSpecCount > 8 {
 		allErrors = append(allErrors, field.Invalid(componentsPath, components, fmt.Sprintf("components contains %v podspecs; at most 8 are allowed", podSpecCount)))
+	}
+
+	// 7. Validate CompletionPolicy triggerRef matches a component
+	if aw.Spec.CompletionPolicy != nil {
+		cpPath := field.NewPath("spec").Child("completionPolicy").Child("triggerRef")
+		ref := aw.Spec.CompletionPolicy.TriggerRef
+		refAPIGroup := ""
+		if ref.APIGroup != nil {
+			refAPIGroup = *ref.APIGroup
+		}
+		found := false
+		for _, component := range components {
+			unstruct := &unstructured.Unstructured{}
+			if _, _, err := unstructured.UnstructuredJSONScheme.Decode(component.Template.Raw, nil, unstruct); err != nil {
+				continue
+			}
+			compGVK := unstruct.GroupVersionKind()
+			if compGVK.Group == refAPIGroup && compGVK.Kind == ref.Kind && unstruct.GetName() == ref.Name {
+				found = true
+				break
+			}
+		}
+		if !found {
+			allErrors = append(allErrors, field.Invalid(cpPath, ref,
+				fmt.Sprintf("triggerRef %s/%s/%s does not match any component", refAPIGroup, ref.Kind, ref.Name)))
+		}
 	}
 
 	return allErrors
@@ -275,6 +302,11 @@ func (w *appWrapperWebhook) validateAppWrapperUpdate(old *awv1beta2.AppWrapper, 
 	// ensure managedBy field is immutable
 	if !ptr.Equal(old.Spec.ManagedBy, new.Spec.ManagedBy) {
 		allErrors = append(allErrors, field.Forbidden(field.NewPath("spec").Child("managedBy"), msg))
+	}
+
+	// ensure completionPolicy is immutable
+	if !reflect.DeepEqual(old.Spec.CompletionPolicy, new.Spec.CompletionPolicy) {
+		allErrors = append(allErrors, field.Forbidden(field.NewPath("spec").Child("completionPolicy"), msg))
 	}
 
 	return allErrors

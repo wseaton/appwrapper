@@ -21,6 +21,7 @@ import (
 	"math/rand"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -215,4 +216,84 @@ func malformedPod(milliCPU int64) awv1beta2.AppWrapperComponent {
 		DeclaredPodSets: []awv1beta2.AppWrapperPodSet{{Replicas: ptr.To(int32(1)), Path: "template"}},
 		Template:        runtime.RawExtension{Raw: jsonBytes},
 	}
+}
+
+const namedJobYAML = `
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: %v
+spec:
+  parallelism: 1
+  completions: 1
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: busybox
+        image: quay.io/project-codeflare/busybox:1.36
+        command: ["sh", "-c", "sleep 10"]
+        resources:
+          requests:
+            cpu: %v`
+
+func namedJob(name string, milliCPU int64) awv1beta2.AppWrapperComponent {
+	yamlString := fmt.Sprintf(namedJobYAML,
+		name,
+		resource.NewMilliQuantity(milliCPU, resource.DecimalSI))
+
+	jsonBytes, err := yaml.YAMLToJSON([]byte(yamlString))
+	Expect(err).NotTo(HaveOccurred())
+	return awv1beta2.AppWrapperComponent{
+		DeclaredPodSets: []awv1beta2.AppWrapperPodSet{{Replicas: ptr.To(int32(1)), Path: "template.spec.template"}},
+		Template:        runtime.RawExtension{Raw: jsonBytes},
+	}
+}
+
+func toAppWrapperWithCompletionPolicy(jobName string, components ...awv1beta2.AppWrapperComponent) *awv1beta2.AppWrapper {
+	aw := toAppWrapper(components...)
+	aw.Spec.CompletionPolicy = &awv1beta2.CompletionPolicy{
+		TriggerRef: v1.TypedLocalObjectReference{
+			APIGroup: ptr.To("batch"),
+			Kind:     "Job",
+			Name:     jobName,
+		},
+	}
+	return aw
+}
+
+// setJobComplete manually sets the Job's status conditions to Complete (envtest has no Job controller)
+func setJobComplete(namespace, name string) {
+	job := &batchv1.Job{}
+	Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, job)).To(Succeed())
+	job.Status.Conditions = append(job.Status.Conditions, batchv1.JobCondition{
+		Type:   batchv1.JobComplete,
+		Status: v1.ConditionTrue,
+	})
+	Expect(k8sClient.Status().Update(ctx, job)).To(Succeed())
+}
+
+// createJobPod manually creates a Pod for a Job (envtest has no Job controller to create pods)
+func createJobPod(aw *awv1beta2.AppWrapper, milliCPU int64) {
+	podObj := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      randName("jobpod"),
+			Namespace: aw.Namespace,
+			Labels:    map[string]string{awv1beta2.AppWrapperLabel: aw.Name},
+		},
+		Spec: v1.PodSpec{
+			RestartPolicy: v1.RestartPolicyNever,
+			Containers: []v1.Container{{
+				Name:    "busybox",
+				Image:   "quay.io/project-codeflare/busybox:1.36",
+				Command: []string{"sh", "-c", "sleep 10"},
+				Resources: v1.ResourceRequirements{
+					Requests: v1.ResourceList{
+						v1.ResourceCPU: *resource.NewMilliQuantity(milliCPU, resource.DecimalSI),
+					},
+				},
+			}},
+		},
+	}
+	Expect(k8sClient.Create(ctx, podObj)).To(Succeed())
 }

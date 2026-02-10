@@ -25,6 +25,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -512,4 +513,131 @@ var _ = Describe("AppWrapper Annotations", func() {
 		Expect(awReconciler.terminalExitCodes(ctx, aw)).Should(Equal([]int{3, 10, 42}))
 		Expect(awReconciler.retryableExitCodes(ctx, aw)).Should(Equal([]int{10, 20}))
 	})
+})
+
+var _ = Describe("AppWrapper CompletionPolicy", func() {
+	var awReconciler *AppWrapperReconciler
+	var awName types.NamespacedName
+	var jobName string
+
+	advanceToRunningWithCompletionPolicy := func() {
+		jobName = randName("trigger-job")
+		By("Create an AppWrapper with CompletionPolicy")
+		aw := toAppWrapperWithCompletionPolicy(jobName, pod(100, 0, true), namedJob(jobName, 100))
+		aw.Spec.Suspend = true
+		Expect(k8sClient.Create(ctx, aw)).To(Succeed())
+		awName = types.NamespacedName{
+			Name:      aw.Name,
+			Namespace: aw.Namespace,
+		}
+		awConfig := config.NewAppWrapperConfig()
+		awConfig.FaultTolerance.FailureGracePeriod = 0 * time.Second
+		awConfig.FaultTolerance.RetryPausePeriod = 0 * time.Second
+		awConfig.FaultTolerance.RetryLimit = 0
+		awConfig.FaultTolerance.SuccessTTL = 0 * time.Second
+
+		awReconciler = &AppWrapperReconciler{
+			Client:   k8sClient,
+			Recorder: &record.FakeRecorder{},
+			Scheme:   k8sClient.Scheme(),
+			Config:   awConfig,
+		}
+
+		By("Reconciling: Empty -> Suspended")
+		_, err := awReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: awName})
+		Expect(err).NotTo(HaveOccurred())
+		aw = getAppWrapper(awName)
+		Expect(aw.Status.Phase).Should(Equal(awv1beta2.AppWrapperSuspended))
+
+		By("Setting suspend to false with PodSetInfos")
+		markerPodSet := awv1beta2.AppWrapperPodSetInfo{
+			Labels: map[string]string{"testkey1": "value1"},
+		}
+		Expect(utils.SetPodSetInfos(aw, []awv1beta2.AppWrapperPodSetInfo{markerPodSet, markerPodSet})).To(Succeed())
+		aw.Spec.Suspend = false
+		Expect(k8sClient.Update(ctx, aw)).To(Succeed())
+
+		By("Reconciling: Suspended -> Resuming")
+		_, err = awReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: awName})
+		Expect(err).NotTo(HaveOccurred())
+		aw = getAppWrapper(awName)
+		Expect(aw.Status.Phase).Should(Equal(awv1beta2.AppWrapperResuming))
+		Expect(controllerutil.ContainsFinalizer(aw, AppWrapperFinalizer)).Should(BeTrue())
+
+		By("Reconciling: Resuming -> Running")
+		_, err = awReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: awName})
+		Expect(err).NotTo(HaveOccurred())
+		aw = getAppWrapper(awName)
+		Expect(aw.Status.Phase).Should(Equal(awv1beta2.AppWrapperRunning))
+
+		By("Creating Job pod manually (envtest has no Job controller)")
+		createJobPod(aw, 100)
+
+		By("Setting all pods to Running")
+		pc, err := utils.ExpectedPodCount(aw)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(setPodStatus(aw, v1.PodRunning, pc)).To(Succeed())
+
+		By("Reconciling: Running -> Running (pods ready)")
+		_, err = awReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: awName})
+		Expect(err).NotTo(HaveOccurred())
+		aw = getAppWrapper(awName)
+		Expect(aw.Status.Phase).Should(Equal(awv1beta2.AppWrapperRunning))
+		Expect(meta.IsStatusConditionTrue(aw.Status.Conditions, string(awv1beta2.PodsReady))).Should(BeTrue())
+	}
+
+	cleanupRemainingPods := func(aw *awv1beta2.AppWrapper) {
+		podList := &v1.PodList{}
+		Expect(k8sClient.List(ctx, podList, &client.ListOptions{Namespace: aw.Namespace})).To(Succeed())
+		for _, p := range podList.Items {
+			if awn, found := p.Labels[awv1beta2.AppWrapperLabel]; found && awn == aw.Name {
+				Expect(k8sClient.Delete(ctx, &p)).To(Succeed())
+			}
+		}
+	}
+
+	AfterEach(func() {
+		if awReconciler == nil {
+			return // nothing to clean up for pure in-memory tests
+		}
+		By("Cleanup the AppWrapper and ensure no Pods remain")
+		aw := &awv1beta2.AppWrapper{}
+		Expect(k8sClient.Get(ctx, awName, aw)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, aw)).To(Succeed())
+
+		By("Reconciling: Deletion processing")
+		_, err := awReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: awName})
+		Expect(err).NotTo(HaveOccurred())
+		_, err = awReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: awName})
+		Expect(err).NotTo(HaveOccurred())
+
+		// envtest has no Job controller, so manually-created pods won't be cascade-deleted
+		cleanupRemainingPods(aw)
+
+		podStatus, err := awReconciler.getPodStatus(ctx, aw)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(podStatus.failed + podStatus.succeeded + podStatus.running + podStatus.pending).Should(Equal(int32(0)))
+	})
+
+	It("Job trigger completion causes AppWrapper to succeed while other pods still running", func() {
+		advanceToRunningWithCompletionPolicy()
+
+		By("Simulating Job completion")
+		setJobComplete(awName.Namespace, jobName)
+
+		By("Reconciling: Running -> Succeeded (trigger completed)")
+		_, err := awReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: awName})
+		Expect(err).NotTo(HaveOccurred())
+
+		aw := getAppWrapper(awName)
+		Expect(aw.Status.Phase).Should(Equal(awv1beta2.AppWrapperSucceeded))
+		Expect(meta.IsStatusConditionTrue(aw.Status.Conditions, string(awv1beta2.ResourcesDeployed))).Should(BeTrue())
+		Expect(meta.IsStatusConditionTrue(aw.Status.Conditions, string(awv1beta2.QuotaReserved))).Should(BeFalse())
+
+		By("Verifying pods were still running at the time of completion")
+		podStatus, err := awReconciler.getPodStatus(ctx, aw)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(podStatus.running).Should(BeNumerically(">", int32(0)))
+	})
+
 })
