@@ -285,20 +285,32 @@ func (r *AppWrapperReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			return ctrl.Result{}, r.resetOrFail(ctx, orig, aw, podStatus.terminalFailure, 1)
 		}
 
-		// Handle Success
-		if podStatus.succeeded >= podStatus.expected && (podStatus.pending+podStatus.running+podStatus.failed == 0) {
-			msg := fmt.Sprintf("%v pods succeeded and no running, pending, or failed pods", podStatus.succeeded)
+		// Handle Success: check completion policy trigger, then fall back to pod-based success
+		var successMsg string
+		if aw.Spec.CompletionPolicy != nil {
+			completed, err := r.isTriggerCompleted(ctx, aw)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if completed {
+				successMsg = fmt.Sprintf("Trigger component %s/%s completed", aw.Spec.CompletionPolicy.TriggerRef.Kind, aw.Spec.CompletionPolicy.TriggerRef.Name)
+			}
+		}
+		if successMsg == "" && podStatus.succeeded >= podStatus.expected && (podStatus.pending+podStatus.running+podStatus.failed == 0) {
+			successMsg = fmt.Sprintf("%v pods succeeded and no running, pending, or failed pods", podStatus.succeeded)
+		}
+		if successMsg != "" {
 			meta.SetStatusCondition(&aw.Status.Conditions, metav1.Condition{
 				Type:    string(awv1beta2.QuotaReserved),
 				Status:  metav1.ConditionFalse,
 				Reason:  string(awv1beta2.AppWrapperSucceeded),
-				Message: msg,
+				Message: successMsg,
 			})
 			meta.SetStatusCondition(&aw.Status.Conditions, metav1.Condition{
 				Type:    string(awv1beta2.ResourcesDeployed),
 				Status:  metav1.ConditionTrue,
 				Reason:  string(awv1beta2.AppWrapperSucceeded),
-				Message: msg,
+				Message: successMsg,
 			})
 			return ctrl.Result{}, r.transitionToPhase(ctx, orig, aw, awv1beta2.AppWrapperSucceeded)
 		}
@@ -759,6 +771,56 @@ func (r *AppWrapperReconciler) getComponentStatus(ctx context.Context, aw *awv1b
 	return summary, nil
 }
 
+// isTriggerCompleted checks whether the trigger component specified by the CompletionPolicy has completed.
+// It uses the unstructured API so it works for any resource type that reports status.conditions.
+func (r *AppWrapperReconciler) isTriggerCompleted(ctx context.Context, aw *awv1beta2.AppWrapper) (bool, error) {
+	ref := aw.Spec.CompletionPolicy.TriggerRef
+	refGroup := ""
+	if ref.APIGroup != nil {
+		refGroup = *ref.APIGroup
+	}
+
+	// Look up the full APIVersion from ComponentStatus (avoids hardcoding version assumptions)
+	var apiVersion string
+	for _, cs := range aw.Status.ComponentStatus {
+		group, _, _ := strings.Cut(cs.APIVersion, "/")
+		if !strings.Contains(cs.APIVersion, "/") {
+			group = ""
+		}
+		if group == refGroup && cs.Kind == ref.Kind && cs.Name == ref.Name {
+			apiVersion = cs.APIVersion
+			break
+		}
+	}
+	if apiVersion == "" {
+		return false, nil
+	}
+
+	obj := &unstructured.Unstructured{}
+	obj.SetAPIVersion(apiVersion)
+	obj.SetKind(ref.Kind)
+	if err := r.Get(ctx, types.NamespacedName{Name: ref.Name, Namespace: aw.Namespace}, obj); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	// Check status.conditions for Complete or Succeeded
+	statusMap, _ := obj.UnstructuredContent()["status"].(map[string]interface{})
+	condArray, _ := statusMap["conditions"].([]interface{})
+	for _, c := range condArray {
+		if m, ok := c.(map[string]interface{}); ok {
+			t, _ := m["type"].(string)
+			s, _ := m["status"].(string)
+			if (t == "Complete" || t == "Succeeded") && s == "True" {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 func (r *AppWrapperReconciler) limitDuration(desired time.Duration) time.Duration {
 	if desired < 0 {
 		return 0 * time.Second
@@ -909,11 +971,27 @@ func (r *AppWrapperReconciler) podMapFunc(ctx context.Context, obj client.Object
 	return nil
 }
 
+// jobMapFunc maps completed Jobs to their owning AppWrappers, triggering reconciliation
+// when a Job reaches a terminal condition (Complete or Failed). This is needed for
+// CompletionPolicy support where a Job's completion triggers AppWrapper success.
+func (r *AppWrapperReconciler) jobMapFunc(ctx context.Context, obj client.Object) []reconcile.Request {
+	job := obj.(*batchv1.Job)
+	if name, ok := job.Labels[awv1beta2.AppWrapperLabel]; ok {
+		for _, c := range job.Status.Conditions {
+			if (c.Type == batchv1.JobComplete || c.Type == batchv1.JobFailed) && c.Status == v1.ConditionTrue {
+				return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: job.Namespace, Name: name}}}
+			}
+		}
+	}
+	return nil
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *AppWrapperReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&awv1beta2.AppWrapper{}).
 		Watches(&v1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.podMapFunc)).
+		Watches(&batchv1.Job{}, handler.EnqueueRequestsFromMapFunc(r.jobMapFunc)).
 		Named(awv1beta2.AppWrapperKind).
 		Complete(r)
 }

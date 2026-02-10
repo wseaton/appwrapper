@@ -57,6 +57,36 @@ spec:
           spec:
             description: AppWrapperSpec defines the desired state of the AppWrapper
             properties:
+              completionPolicy:
+                description: |-
+                  CompletionPolicy defines an optional policy for determining AppWrapper completion
+                  based on a single trigger component rather than requiring all pods to succeed.
+                properties:
+                  triggerRef:
+                    description: |-
+                      TriggerRef identifies the component whose completion determines AppWrapper completion.
+                      The referenced resource must match one of the AppWrapper's components by apiGroup, kind, and name.
+                    properties:
+                      apiGroup:
+                        description: |-
+                          APIGroup is the group for the resource being referenced.
+                          If APIGroup is not specified, the specified Kind must be in the core API group.
+                          For any other third-party types, APIGroup is required.
+                        type: string
+                      kind:
+                        description: Kind is the type of resource being referenced
+                        type: string
+                      name:
+                        description: Name is the name of resource being referenced
+                        type: string
+                    required:
+                    - kind
+                    - name
+                    type: object
+                    x-kubernetes-map-type: atomic
+                required:
+                - triggerRef
+                type: object
               components:
                 description: Components lists the components contained in the AppWrapper
                 items:
