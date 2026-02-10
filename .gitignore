@@ -29,3 +29,6 @@ go.work
 
 # CRDs for unit tests
 dep-crds
+
+# Local justfile (not committed)
+justfile.local

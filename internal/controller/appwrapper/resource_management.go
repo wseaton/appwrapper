@@ -231,28 +231,45 @@ func (r *AppWrapperReconciler) createComponent(ctx context.Context, aw *awv1beta
 		if err != nil {
 			return err, true // Should not happen, path validity is enforced by validateAppWrapperInvariants
 		}
-		if md, ok := p["metadata"]; !ok || md == nil {
-			p["metadata"] = make(map[string]interface{})
-		}
-		metadata := p["metadata"].(map[string]interface{})
-		spec := p["spec"].(map[string]interface{}) // Must exist, enforced by validateAppWrapperInvariants
 
-		// Annotations
-		if len(toInject.Annotations) > 0 {
-			existing := toMap(metadata["annotations"])
-			if err := utilmaps.HaveConflict(existing, toInject.Annotations); err != nil {
-				return fmt.Errorf("conflict updating annotations: %w", err), true
+		// Determine if the path resolves to a PodTemplateSpec (has metadata + spec)
+		// or a raw PodSpec (containers directly at top level, e.g. LLMInferenceService).
+		var metadata map[string]interface{}
+		var spec map[string]interface{}
+		if _, hasPTSSpec := p["spec"].(map[string]interface{}); hasPTSSpec {
+			// PodTemplateSpec: metadata and spec are sub-fields
+			if md, ok := p["metadata"]; !ok || md == nil {
+				p["metadata"] = make(map[string]interface{})
 			}
-			metadata["annotations"] = utilmaps.MergeKeepFirst(existing, toInject.Annotations)
+			metadata = p["metadata"].(map[string]interface{})
+			spec = p["spec"].(map[string]interface{})
+		} else {
+			// Raw PodSpec: the map IS the spec, no metadata wrapper exists
+			metadata = nil
+			spec = p
 		}
 
-		// Labels
-		mergedLabels := utilmaps.MergeKeepFirst(toInject.Labels, awLabels)
-		existing := toMap(metadata["labels"])
-		if err := utilmaps.HaveConflict(existing, mergedLabels); err != nil {
-			return fmt.Errorf("conflict updating labels: %w", err), true
+		// Annotations and Labels require a metadata wrapper (PodTemplateSpec).
+		// For raw PodSpec paths, metadata injection is skipped since PodSpec has no metadata field
+		// and the CRD controller is responsible for pod-level metadata.
+		if metadata != nil {
+			// Annotations
+			if len(toInject.Annotations) > 0 {
+				existing := toMap(metadata["annotations"])
+				if err := utilmaps.HaveConflict(existing, toInject.Annotations); err != nil {
+					return fmt.Errorf("conflict updating annotations: %w", err), true
+				}
+				metadata["annotations"] = utilmaps.MergeKeepFirst(existing, toInject.Annotations)
+			}
+
+			// Labels
+			mergedLabels := utilmaps.MergeKeepFirst(toInject.Labels, awLabels)
+			existing := toMap(metadata["labels"])
+			if err := utilmaps.HaveConflict(existing, mergedLabels); err != nil {
+				return fmt.Errorf("conflict updating labels: %w", err), true
+			}
+			metadata["labels"] = utilmaps.MergeKeepFirst(existing, mergedLabels)
 		}
-		metadata["labels"] = utilmaps.MergeKeepFirst(existing, mergedLabels)
 
 		// NodeSelectors
 		if len(toInject.NodeSelector) > 0 {
